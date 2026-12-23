@@ -2,9 +2,11 @@
 import asyncio
 import json
 import base64
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
+from contextlib import closing
+import re
 from django.utils import timezone
-from .db_operations import get_latest_frame
+from .db_operations import get_db_connection, get_latest_frame
 from .redis_operations import connect_redis
 from .config import ALERT_QUEUE
 import pytz
@@ -14,87 +16,134 @@ from asgiref.sync import sync_to_async
 
 logger = logging.getLogger(__name__)
 
-def convert_to_utc(t, tz_name='America/New_York'):
-    """Convert a time to UTC."""
-    local_tz = pytz.timezone(tz_name)
-    today = datetime.now(local_tz).date()
-    local_dt = local_tz.localize(datetime.combine(today, t))
-    return local_dt.astimezone(pytz.UTC).time()
+# Define the time periods and cameras with cron-like notation
+# Format: "camera_id": [("start_time", "end_time", [days_of_week])]
+# Days of week: 0 = Monday, 1 = Tuesday, ..., 6 = Sunday
+WINDOWS = {
+    "sHlS7ewuGDEd2ef4": [
+        ("11:52", "12:00", range(7)),
+        ("15:45", "15:55", range(0, 6)),
+        ("18:40", "18:45", range(0, 6))
+    ],
+    "g8rHNVCflWO1ptKN": [
+        ("03:33", "04:00", range(7)),
+        ("10:30", "11:10", range(0, 6)),
+        ("15:30", "15:45", range(7)),
+        ("18:15", "18:25", range(7))
+    ]
+}
 
-# Helper function to check if current time is within a specified range
-def is_time_in_range(start, end, current):
-    if start <= end:
-        return start <= current <= end
-    else:  # Crosses midnight
-        return start <= current or current <= end
 
-# Helper function to check if current day is in specified days
-def is_day_match(current_day, days):
-    return current_day in days
+LOCAL = pytz.timezone("America/New_York")
+KITCHEN = "g8rHNVCflWO1ptKN"
+# Admit explicit observations, not generic room descriptions or guesses.
+VISIBLE = re.compile(
+    r"\b(?:a (?:person|man|woman)|an individual|(?:two|three|several|multiple) "
+    r"(?:people|individuals|persons|men|women)) (?:is |are )?"
+    r"(?:present|visible|standing|working|walking|seated|sitting|preparing|"
+    r"cooking|wearing|bending|in the (?:room|kitchen|foreground|background))\b", re.I)
+UNCERTAIN = re.compile(
+    r"\b(?:no|not|nobody|without|empty|unoccupied|unclear|possibly|might|"
+    r"could|maybe|may|would|if|poster|painting|photograph of|reflection)\b", re.I)
+
+
+def corroborated(rows):
+    first = None
+    for recorded, description, data_id in rows:
+        for sentence in re.split(r"[.!?;\n]", description or ""):
+            match = VISIBLE.search(sentence)
+            if match and not UNCERTAIN.search(sentence[:match.end()]):
+                if first is None:
+                    first = recorded, data_id
+                elif data_id != first[1] and recorded - first[0] >= timedelta(minutes=1):
+                    return True
+                break
+    return False
+
+
+def evidence(camera, start, end):
+    # FrameConsumer can advance timestamp without analyzing another image.
+    # db_timestamp is the original local insertion time. Require both in scope.
+    conn = get_db_connection()
+    if conn is None:
+        raise RuntimeError("No database connection")
+    with closing(conn), conn.cursor() as cur:
+        cur.execute("""
+            SELECT db_timestamp, description, data_id FROM visionmon_metadata
+            WHERE camera_id = %s AND timestamp >= %s AND timestamp < %s
+              AND db_timestamp >= %s AND db_timestamp < %s AND data_id IS NOT NULL
+            ORDER BY db_timestamp
+        """, (camera, start, end, start, end))
+        rows = cur.fetchall()
+        if camera == KITCHEN and corroborated(rows):
+            return True, None
+        if rows:
+            cur.execute("SELECT data FROM visionmon_binary_data WHERE id = %s",
+                        (rows[-1][2],))
+            result = cur.fetchone()
+            if result:
+                return False, result[0]
+        return False, None
+
+
+# Use one atomic operation across scheduler ticks, restarts and workers.
+# Push first so a queue type error cannot mark an unsent alert complete.
+ENQUEUE = """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('RPUSH', KEYS[2], ARGV[1])
+redis.call('SET', KEYS[1], 'queued', 'EX', 172800)
+return 1
+"""
+
+
+def check_window(client, camera, now, begin, finish):
+    def boundary(hm):
+        return LOCAL.localize(datetime.combine(now.date(), datetime.strptime(hm, "%H:%M").time()))
+
+    start, end = boundary(begin), boundary(finish)
+    if not start <= now < end:
+        return
+    key = f"visionmon:noshow:v2:{camera}:{now.date()}:{begin}-{finish}"
+    if client.exists(key):
+        return
+    # Preserve the existing 30-minute webhook grace. A hit covers this
+    # window even when the key expires before the last poll.
+    if client.get(f"webhook:{camera}"):
+        client.set(key, "webhook", ex=172800, nx=True)
+        logger.info("No-show %s %s: webhook confirmed", camera, begin)
+        return
+    # Allow two independent Kitchen samples, but don't let late arrivals
+    # erase a missed start. Up_Pujari retains its first scheduled check.
+    if camera == KITCHEN and now < start + timedelta(minutes=3):
+        return
+    if camera == KITCHEN:
+        present, frame = evidence(camera, start.replace(tzinfo=None), now.replace(tzinfo=None))
+    else:
+        present, frame = False, get_latest_frame(camera)
+        if not frame:
+            return
+    if present:
+        client.set(key, "descriptions", ex=172800, nx=True)
+        logger.info("No-show %s %s: corroborated activity", camera, begin)
+        return
+    message = f"Presence unconfirmed at {now:%H:%M} Eastern (scheduled {begin}-{finish})."
+    if not frame:
+        message += " No fresh frame available. Check camera coverage."
+    payload = json.dumps(dict(camera_id=camera, check_time=f"{begin}-{finish} local",
+                              message=message, frame=base64.b64encode(frame or b"").decode()))
+    if client.eval(ENQUEUE, 2, key, ALERT_QUEUE, payload):
+        logger.info("No-show %s %s: queued once", camera, begin)
+
 
 def check_no_shows():
-    redis_client = connect_redis()
-    # Define the time periods and cameras with cron-like notation
-    # Format: "camera_id": [("start_time", "end_time", [days_of_week])]
-    # Days of week: 0 = Monday, 1 = Tuesday, ..., 6 = Sunday
-    no_show_checks = {
-        "sHlS7ewuGDEd2ef4": [
-            ("11:52", "12:00", range(7)),
-            ("15:45", "15:55", range(0, 6)),
-            ("18:40", "18:45", range(0, 6))
-        ],
-        "g8rHNVCflWO1ptKN": [
-            ("03:33", "04:00", range(7)),
-            ("10:30", "11:10", range(0, 6)),
-            ("15:30", "15:45", range(7)),
-            ("18:15", "18:25", range(7))
-        ]
-    }
+    now = timezone.now().astimezone(LOCAL)
+    logger.info("No-show v2 check at %s", now)
+    with closing(connect_redis()) as client:
+        for camera, periods in WINDOWS.items():
+            for begin, finish, days in periods:
+                if now.weekday() in days:
+                    check_window(client, camera, now, begin, finish)
 
-    current_time_utc = timezone.now()
-    current_time_only_utc = current_time_utc.time()
-    current_day_utc = current_time_utc.weekday()
-
-    logger.info(f"Starting no-show checks at UTC: {current_time_utc}")
-
-    for camera_id, time_periods in no_show_checks.items():
-        logger.info(f"Checking camera {camera_id}")
-        for start_time_str, end_time_str, days in time_periods:
-            start_time_local = datetime.strptime(start_time_str, "%H:%M").time()
-            end_time_local = datetime.strptime(end_time_str, "%H:%M").time()
-            
-            # Convert local times to UTC
-            start_time_utc = convert_to_utc(start_time_local)
-            end_time_utc = convert_to_utc(end_time_local)
-
-            if is_time_in_range(start_time_utc, end_time_utc, current_time_only_utc) and current_day_utc in days:
-                logger.info(f"Time period match for camera {camera_id}: {start_time_str}-{end_time_str} local ({start_time_utc}-{end_time_utc} UTC). Current UTC time: {current_time_only_utc}")
-                # Rest of your check logic here
-                # Check if we have a webhook hit in Redis
-                last_hit = redis_client.get(f"webhook:{camera_id}")
-                if not last_hit:
-                    logger.info(f"No webhook hit found for camera {camera_id}")
-                    # No webhook hit during this period, create an alert
-                    frame = get_latest_frame(camera_id)
-                    if frame:
-                        frame_base64 = base64.b64encode(frame).decode('utf-8')
-                        alert_data = {
-                            'camera_id': camera_id,
-                            'check_time': f"{start_time_str}-{end_time_str} local",
-                            'message': f"No person detected for camera {camera_id} between {start_time_str}-{end_time_str} local time",
-                            'frame': frame_base64
-                        }
-                        redis_client.rpush(ALERT_QUEUE, json.dumps(alert_data))
-                        logger.info(f"No-show alert created for camera {camera_id}")
-                    else:
-                        logger.warning(f"Failed to get latest frame for camera {camera_id}")
-                else:
-                    logger.info(f"Webhook hit found for camera {camera_id}, no alert needed")
-            else:
-                logger.info(f"No time period match for camera {camera_id}: {start_time_str}-{end_time_str} local ({start_time_utc}-{end_time_utc} UTC). Current UTC time: {current_time_only_utc}")
-
-    redis_client.close()
-    logger.info("Completed no-show checks")
 
 async def run_no_show_checks():
     while True:
