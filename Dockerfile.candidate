@@ -1,0 +1,2 @@
+FROM jagadguru/vision-monitor-website@sha256:12f9e87d36a9ee71282609020d2dbf1aea994833a50007f66765abd80028f884
+COPY vision_monitor_website/monitor/scheduled_tasks.py vision_monitor_website/monitor/test_decisions.py /opt/app/vision_monitor_website/monitor/

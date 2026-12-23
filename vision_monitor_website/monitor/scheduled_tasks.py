@@ -1,5 +1,6 @@
 # monitor/scheduled_tasks.py
 import asyncio
+import os
 import json
 import base64
 from datetime import datetime, timedelta
@@ -47,18 +48,37 @@ UNCERTAIN = re.compile(
     r"could|maybe|may|would|if|poster|painting|photograph of|reflection)\b", re.I)
 
 
+def caption_positive(description):
+    for sentence in re.split(r"[.!?;\n]", description or ""):
+        match = VISIBLE.search(sentence)
+        if match and not UNCERTAIN.search(sentence[:match.end()]):
+            return True
+    return False
+
+
 def corroborated(rows):
     first = None
     for recorded, description, data_id in rows:
-        for sentence in re.split(r"[.!?;\n]", description or ""):
-            match = VISIBLE.search(sentence)
-            if match and not UNCERTAIN.search(sentence[:match.end()]):
-                if first is None:
-                    first = recorded, data_id
-                elif data_id != first[1] and recorded - first[0] >= timedelta(minutes=1):
-                    return True
-                break
+        if caption_positive(description):
+            if first is None:
+                first = recorded, data_id
+            elif data_id != first[1] and recorded - first[0] >= timedelta(minutes=1):
+                return True
     return False
+
+
+def structured_presence(rows):
+    """Use explicit state when available. Abstentions cannot suppress a warning."""
+    hits = []
+    seen = set()
+    for inserted, caption, key, captured, event, state, model in rows:
+        if key in seen or event != "kitchen_presence" or model != "Qwen3VL-8B-Instruct-Q8_0-v1":
+            continue
+        seen.add(key)
+        if state == "present" or (state is None and caption_positive(caption)):
+            hits.append((captured, inserted))
+    return any(abs(a - b) >= timedelta(minutes=1) and abs(x - y) >= timedelta(minutes=1)
+               for a, x in hits for b, y in hits)
 
 
 def evidence(camera, start, end):
@@ -68,14 +88,27 @@ def evidence(camera, start, end):
     if conn is None:
         raise RuntimeError("No database connection")
     with closing(conn), conn.cursor() as cur:
-        cur.execute("""
-            SELECT db_timestamp, description, data_id FROM visionmon_metadata
-            WHERE camera_id = %s AND timestamp >= %s AND timestamp < %s
-              AND db_timestamp >= %s AND db_timestamp < %s AND data_id IS NOT NULL
-            ORDER BY db_timestamp
-        """, (camera, start, end, start, end))
-        rows = cur.fetchall()
-        if camera == KITCHEN and corroborated(rows):
+        if camera == KITCHEN and os.getenv("VISION_DECISIONS") == "live":
+            cur.execute("""
+                SELECT db_timestamp, description, data_id, captured_at, decision_event,
+                       decision_state, decision_model FROM visionmon_metadata
+                WHERE camera_id = %s AND captured_at >= %s AND captured_at < %s
+                  AND db_timestamp >= captured_at AND db_timestamp < %s
+                  AND db_timestamp <= captured_at + interval '120 seconds'
+                  AND data_id IS NOT NULL ORDER BY db_timestamp
+            """, (camera, start, end, end))
+            rows = cur.fetchall()
+            present = structured_presence(rows)
+        else:
+            cur.execute("""
+                SELECT db_timestamp, description, data_id FROM visionmon_metadata
+                WHERE camera_id = %s AND timestamp >= %s AND timestamp < %s
+                  AND db_timestamp >= %s AND db_timestamp < %s AND data_id IS NOT NULL
+                ORDER BY db_timestamp
+            """, (camera, start, end, start, end))
+            rows = cur.fetchall()
+            present = camera == KITCHEN and corroborated(rows)
+        if present:
             return True, None
         if rows:
             cur.execute("SELECT data FROM visionmon_binary_data WHERE id = %s",
