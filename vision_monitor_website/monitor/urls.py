@@ -4,7 +4,7 @@ from django.views.static import serve
 from django.conf import settings
 import os
 
-from . import views
+from . import dashboard, views
 from .image_handling import get_latest_image, get_composite_image, get_frame_image
 from .notifications import test_notification
 
@@ -13,6 +13,8 @@ def serve_favicon(request):
     return serve(request, os.path.basename(favicon_path), os.path.dirname(favicon_path))
 
 urlpatterns = [
+    path('monitor/status/', dashboard.status, name='monitor_status'),
+    path('monitor/preview/<int:index>/', dashboard.preview, name='monitor_preview'),
     path('', views.home, name='home'),
     path('monitor/', views.monitor, name='monitor'),
     path('test_websocket/', views.test_websocket, name='test_websocket'),

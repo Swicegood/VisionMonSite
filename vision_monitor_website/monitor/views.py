@@ -9,9 +9,8 @@ from asgiref.sync import async_to_sync
 import json
 from datetime import timedelta
 
-from .db_operations import fetch_latest_facility_state, fetch_latest_frame_analyses, fetch_recent_llm_outputs, insert_facility_status, fetch_timeline_events, fetch_timeline_events_paginated
+from .db_operations import fetch_latest_frame_analyses, insert_facility_status, fetch_timeline_events, fetch_timeline_events_paginated
 from .state_management import parse_facility_state
-from .image_handling import get_composite_images
 from .notifications import notify, test_notification
 import base64
 from django.views.decorators.csrf import csrf_exempt
@@ -27,46 +26,8 @@ def home(request):
     return render(request, 'monitor/home.html')
 
 def monitor(request):
-    raw_message = fetch_latest_facility_state()
-    if raw_message:
-        facility_state, camera_states, alerts = parse_facility_state(raw_message[0])
-        timestamp = raw_message[1]
-    else:
-        facility_state, camera_states = None, {}
+    return render(request, 'monitor/monitor.html')
 
-    latest_frame_analyses = fetch_latest_frame_analyses()
-    llm_outputs = fetch_recent_llm_outputs()
-
-    composite_images = get_composite_images(latest_frame_analyses)
-
-    initial_data = {
-        'facility_state': facility_state,
-        'camera_states': camera_states,
-        'camera_feeds': [
-            {
-                'cameraId': analysis[0],
-                'cameraIndex': analysis[1],
-                'timestamp': analysis[2].isoformat(),
-                'description': analysis[3],
-                'cameraName': analysis[4],
-                'compositeImage': composite_images.get(analysis[0], '')
-            } for analysis in latest_frame_analyses
-        ],
-        'llm_outputs': [
-            {
-                'cameraId': output[0],
-                'cameraIndex': output[1],
-                'timestamp': output[2].isoformat(),
-                'description': output[3],
-                'cameraName': output[4]
-            } for output in llm_outputs
-        ]
-    }
-
-    return render(request, 'monitor/monitor.html', {
-        'initial_data': initial_data,
-        'composite_images': composite_images
-    })
 
 def timeline_view(request):
     end_time = timezone.now()

@@ -43,3 +43,25 @@ class LLMOutputConsumer(AsyncWebsocketConsumer):
 
         await self.send(text_data=json.dumps(outgoing_message))
         logger.debug(f"Sent message of type '{message_type}' to WebSocket: {message}")
+
+class MonitorAlertConsumer(LLMOutputConsumer):
+    """Receive only typed alerts, without forwarding the caption stream."""
+
+    async def receive(self, text_data=None, bytes_data=None):
+        return
+
+    async def send_message(self, event):
+        from .config import camera_names, camera_indexes
+        try:
+            data = json.loads(event["message"])
+            if data.get("type") != "alert":
+                return
+            status = {"ALERT": "alert", "RESOLVED": "resolved", "FLAPPING_START": "flapping",
+                      "FLAPPING_END": "stable"}[data["alert_type"]]
+            for key, name in camera_names.items():
+                index = camera_indexes[key]
+                if data["camera_id"] in (key, name, f"{name} {index}"):
+                    await self.send(text_data=json.dumps({"index": index, "status": status}))
+                    return
+        except (ValueError, AttributeError, KeyError, TypeError):
+            return
